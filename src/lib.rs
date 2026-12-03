@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! SigmaOS-bounce-keys: bounce keys component model.
 //!
 //! Real implementation: keys, events, validation, deterministic storage.

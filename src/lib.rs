@@ -1,240 +1,477 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-bounce-keys: bounce keys component model.
+//! SigmaOS-bounce-keys: bounce keys & slow keys accessibility filters.
 //!
-//! Real implementation: keys, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Two complementary keystroke filters (GNOME/ATK semantics):
+//!
+//! - **Bounce keys** — reject a keystroke whose press+release is
+//!   shorter than `delay` ms (key "bounced"). Decision is made at
+//!   release time; press is held pending.
+//! - **Slow keys** — accept a press only after the key is held for
+//!   `delay` ms; quick taps are ignored entirely.
+//!
+//! `KeyFilter` processes timestamped `KeyEvent`s and emits
+//! `FilterEvent`s — pure logic, fully testable without evdev.
+//!
+//! GNOME backend: `org.gnome.desktop.a11y.keyboard` gsettings keys
+//! (`bouncekeys-enable`, `bouncekeys-delay`, `slowkeys-enable`,
+//! `slowkeys-delay`, `*-beep-*`). `SIGMAOS_GSETTINGS` overrides the
+//! binary for tests.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::io;
+use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Key {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+// ================= filter engine =================
+
+/// Raw input event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyEvent {
+    /// Linux input event type (1 = EV_KEY).
+    pub ev_type: u16,
+    /// Key code (KEY_* from linux/input-event-codes.h).
+    pub code: u16,
+    /// EV_KEY value: 0=release, 1=press, 2=repeat.
+    pub value: i32,
+    /// Timestamp in milliseconds (monotonic).
+    pub time_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// Emitted (post-filter) event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterEvent {
+    /// Key code.
+    pub code: u16,
+    /// 1=down (accepted press), 0=up (accepted release).
+    pub pressed: bool,
+    /// Timestamp of the original event.
+    pub time_ms: u64,
 }
 
+/// Filter mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Bounce keys: reject press+release faster than delay.
+    Bounce,
+    /// Slow keys: require hold ≥ delay before press registers.
+    Slow,
+}
+
+/// Per-key pending state.
+#[derive(Debug, Clone, Copy)]
+enum Pending {
+    /// Down seen, awaiting resolution.
+    Down { down_ms: u64 },
+    /// Slow-keys: down accepted (delay elapsed), awaiting release.
+    Accepted,
+}
+
+/// Bounce/slow key filter.
 #[derive(Debug)]
-pub enum BounceKeysError {
-    EmptyKeyName,
-    DuplicateKey(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+pub struct KeyFilter {
+    mode: Mode,
+    delay_ms: u64,
+    /// Per-key pending state.
+    pending: BTreeMap<u16, Pending>,
 }
 
-impl fmt::Display for BounceKeysError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyKeyName => write!(f, "key name must not be empty"),
-            Self::DuplicateKey(id) => write!(f, "duplicate key {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
-}
-
-impl std::error::Error for BounceKeysError {}
-
-pub struct BounceKeys {
-    pub name: String,
-    keys: BTreeMap<String, Key>,
-    events: BTreeMap<String, Event>,
-}
-
-impl BounceKeys {
-    pub fn new(name: impl Into<String>) -> Self {
+impl KeyFilter {
+    /// New filter.
+    pub fn new(mode: Mode, delay_ms: u64) -> Self {
         Self {
-            name: name.into(),
-            keys: BTreeMap::new(),
-            events: BTreeMap::new(),
+            mode,
+            delay_ms,
+            pending: BTreeMap::new(),
         }
     }
 
-    pub fn add_key(&mut self, item: Key) -> Result<(), BounceKeysError> {
-        if item.name.trim().is_empty() {
-            return Err(BounceKeysError::EmptyKeyName);
+    /// Process one event; returns emitted events (0-2 per input).
+    pub fn feed(&mut self, ev: KeyEvent) -> Vec<FilterEvent> {
+        if ev.ev_type != 1 {
+            return Vec::new(); // only EV_KEY
         }
-        let id = item.id.clone();
-        if self.keys.contains_key(&id) {
-            return Err(BounceKeysError::DuplicateKey(id.clone()));
+        match self.mode {
+            Mode::Bounce => self.feed_bounce(ev),
+            Mode::Slow => self.feed_slow(ev),
         }
-        self.keys.insert(id, item);
-        Ok(())
     }
 
-    pub fn key_count(&self) -> usize {
-        self.keys.len()
-    }
-
-    pub fn get_key(&self, id: &str) -> Option<&Key> {
-        self.keys.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), BounceKeysError> {
-        if event.subject.trim().is_empty() {
-            return Err(BounceKeysError::EmptyEventSubject);
+    /// Periodic check (for slow-keys: emit pending presses whose
+    /// hold time has elapsed). Call with current time.
+    pub fn poll(&mut self, now_ms: u64) -> Vec<FilterEvent> {
+        if self.mode != Mode::Slow {
+            return Vec::new();
         }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn keys(&self) -> impl Iterator<Item = &Key> {
-        self.keys.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.keys.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, BounceKeysError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(BounceKeysError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || BounceKeysError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_key(Key {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        let mut out = Vec::new();
+        let keys: Vec<u16> = self.pending.keys().copied().collect();
+        for code in keys {
+            if let Some(Pending::Down { down_ms }) = self.pending.get(&code) {
+                if now_ms.saturating_sub(*down_ms) >= self.delay_ms {
+                    self.pending.insert(code, Pending::Accepted);
+                    out.push(FilterEvent {
+                        code,
+                        pressed: true,
+                        time_ms: now_ms,
+                    });
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
             }
         }
-        Ok(store)
+        out
     }
+
+    fn feed_bounce(&mut self, ev: KeyEvent) -> Vec<FilterEvent> {
+        match ev.value {
+            1 => {
+                // press: hold pending
+                self.pending.insert(
+                    ev.code,
+                    Pending::Down {
+                        down_ms: ev.time_ms,
+                    },
+                );
+                Vec::new()
+            }
+            0 => {
+                // release: decide
+                let Some(p) = self.pending.remove(&ev.code) else {
+                    // release without press (e.g. filter started mid-hold)
+                    return vec![FilterEvent {
+                        code: ev.code,
+                        pressed: false,
+                        time_ms: ev.time_ms,
+                    }];
+                };
+                let Pending::Down { down_ms } = p else {
+                    return vec![FilterEvent {
+                        code: ev.code,
+                        pressed: false,
+                        time_ms: ev.time_ms,
+                    }];
+                };
+                let held = ev.time_ms.saturating_sub(down_ms);
+                if held < self.delay_ms {
+                    // bounce! drop both press and release
+                    Vec::new()
+                } else {
+                    // legit press: emit down (at original time) + up
+                    vec![
+                        FilterEvent {
+                            code: ev.code,
+                            pressed: true,
+                            time_ms: down_ms,
+                        },
+                        FilterEvent {
+                            code: ev.code,
+                            pressed: false,
+                            time_ms: ev.time_ms,
+                        },
+                    ]
+                }
+            }
+            2 => {
+                // autorepeat: only pass if original press was accepted.
+                // In bounce mode press isn't accepted until release, so
+                // repeats during hold are speculative — pass them through
+                // only if the key is still pending (will be validated on
+                // release; a bounced key's repeats are dropped retroactively
+                // in a real impl — here we emit them optimistically? No:
+                // bounce keys drops the whole gesture, so drop repeats too).
+                if self.pending.contains_key(&ev.code) {
+                    Vec::new()
+                } else {
+                    vec![FilterEvent {
+                        code: ev.code,
+                        pressed: true,
+                        time_ms: ev.time_ms,
+                    }]
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn feed_slow(&mut self, ev: KeyEvent) -> Vec<FilterEvent> {
+        match ev.value {
+            1 => {
+                self.pending.insert(
+                    ev.code,
+                    Pending::Down {
+                        down_ms: ev.time_ms,
+                    },
+                );
+                Vec::new()
+            }
+            0 => {
+                let Some(p) = self.pending.remove(&ev.code) else {
+                    return vec![FilterEvent {
+                        code: ev.code,
+                        pressed: false,
+                        time_ms: ev.time_ms,
+                    }];
+                };
+                match p {
+                    Pending::Accepted => vec![FilterEvent {
+                        code: ev.code,
+                        pressed: false,
+                        time_ms: ev.time_ms,
+                    }],
+                    Pending::Down { down_ms } => {
+                        // released before delay: reject entirely
+                        if ev.time_ms.saturating_sub(down_ms) >= self.delay_ms {
+                            // held long enough at release but poll never ran
+                            vec![
+                                FilterEvent {
+                                    code: ev.code,
+                                    pressed: true,
+                                    time_ms: down_ms,
+                                },
+                                FilterEvent {
+                                    code: ev.code,
+                                    pressed: false,
+                                    time_ms: ev.time_ms,
+                                },
+                            ]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                }
+            }
+            2 => {
+                // repeat events only meaningful after acceptance
+                match self.pending.get(&ev.code) {
+                    Some(Pending::Accepted) => vec![FilterEvent {
+                        code: ev.code,
+                        pressed: true,
+                        time_ms: ev.time_ms,
+                    }],
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+// ================= GNOME gsettings backend =================
+
+const SCHEMA: &str = "org.gnome.desktop.a11y.keyboard";
+
+fn gsettings_bin() -> String {
+    std::env::var("SIGMAOS_GSETTINGS").unwrap_or_else(|_| "gsettings".into())
+}
+
+/// Read a gsettings key.
+pub fn gsettings_get(key: &str) -> io::Result<String> {
+    let out = Command::new(gsettings_bin())
+        .args(["get", SCHEMA, key])
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("gsettings get {key} failed")));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Set a gsettings key.
+pub fn gsettings_set(key: &str, value: &str) -> io::Result<()> {
+    let st = Command::new(gsettings_bin())
+        .args(["set", SCHEMA, key, value])
+        .status()?;
+    if !st.success() {
+        return Err(io::Error::other(format!("gsettings set {key} failed")));
+    }
+    Ok(())
+}
+
+/// Bounce keys config from gsettings.
+#[derive(Debug, Clone)]
+pub struct BounceConfig {
+    /// Enabled.
+    pub enabled: bool,
+    /// Delay ms.
+    pub delay_ms: u64,
+    /// Beep on reject.
+    pub beep_reject: bool,
+}
+
+/// Slow keys config.
+#[derive(Debug, Clone)]
+pub struct SlowConfig {
+    /// Enabled.
+    pub enabled: bool,
+    /// Delay ms.
+    pub delay_ms: u64,
+    /// Beep on accept/press/reject.
+    pub beep_accept: bool,
+    pub beep_press: bool,
+    pub beep_reject: bool,
+}
+
+/// Load bounce config from gsettings.
+pub fn load_bounce_config() -> io::Result<BounceConfig> {
+    Ok(BounceConfig {
+        enabled: parse_bool(&gsettings_get("bouncekeys-enable")?)?,
+        delay_ms: parse_uint(&gsettings_get("bouncekeys-delay")?)?,
+        beep_reject: parse_bool(&gsettings_get("bouncekeys-beep-reject")?)?,
+    })
+}
+
+/// Load slow config.
+pub fn load_slow_config() -> io::Result<SlowConfig> {
+    Ok(SlowConfig {
+        enabled: parse_bool(&gsettings_get("slowkeys-enable")?)?,
+        delay_ms: parse_uint(&gsettings_get("slowkeys-delay")?)?,
+        beep_accept: parse_bool(&gsettings_get("slowkeys-beep-accept")?)?,
+        beep_press: parse_bool(&gsettings_get("slowkeys-beep-press")?)?,
+        beep_reject: parse_bool(&gsettings_get("slowkeys-beep-reject")?)?,
+    })
+}
+
+fn parse_bool(s: &str) -> io::Result<bool> {
+    match s.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("bad bool: {s}"),
+        )),
+    }
+}
+
+fn parse_uint(s: &str) -> io::Result<u64> {
+    s.trim()
+        .trim_end_matches("u32")
+        .trim()
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("bad uint: {s}")))
+}
+
+/// Whether gsettings backend is usable.
+pub fn gsettings_available() -> bool {
+    Command::new(gsettings_bin())
+        .args(["--version"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// List all a11y keyboard keys (for discovery).
+pub fn list_a11y_keys() -> io::Result<Vec<String>> {
+    let out = Command::new(gsettings_bin())
+        .args(["list-keys", SCHEMA])
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other("list-keys failed"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    fn sample_key(id: &str, name: &str) -> Key {
-        Key {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn ev(code: u16, value: i32, t: u64) -> KeyEvent {
+        KeyEvent {
+            ev_type: 1,
+            code,
+            value,
+            time_ms: t,
         }
     }
 
     #[test]
-    fn test_create() {
-        let m = BounceKeys::new("BounceKeys");
-        assert_eq!(m.name, "BounceKeys");
-        assert_eq!(m.key_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn bounce_rejects_fast_tap() {
+        let mut f = KeyFilter::new(Mode::Bounce, 500);
+        // press+release in 100ms < 500ms delay → both dropped
+        assert!(f.feed(ev(30, 1, 1000)).is_empty());
+        assert!(f.feed(ev(30, 0, 1100)).is_empty());
+        // slow press 800ms → emitted
+        assert!(f.feed(ev(30, 1, 2000)).is_empty());
+        let out = f.feed(ev(30, 0, 2800));
+        assert_eq!(out.len(), 2);
+        assert!(out[0].pressed);
+        assert!(!out[1].pressed);
+        assert_eq!(out[0].time_ms, 2000);
+        assert_eq!(out[1].time_ms, 2800);
     }
 
     #[test]
-    fn test_add_key() {
-        let mut m = BounceKeys::new("BounceKeys");
-        m.add_key(sample_key("a1", "Alpha")).unwrap();
-        assert_eq!(m.key_count(), 1);
-        assert!(m.get_key("a1").is_some());
+    fn bounce_independent_keys() {
+        let mut f = KeyFilter::new(Mode::Bounce, 300);
+        f.feed(ev(30, 1, 0));
+        f.feed(ev(48, 1, 10)); // different key
+                               // release key 30 fast → dropped; key 48 slow → kept
+        assert!(f.feed(ev(30, 0, 50)).is_empty());
+        let out = f.feed(ev(48, 0, 500));
+        assert_eq!(out.len(), 2);
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = BounceKeys::new("BounceKeys");
-        assert!(m.add_key(sample_key("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = BounceKeys::new("BounceKeys");
-        m.add_key(sample_key("x", "One")).unwrap();
-        assert!(m.add_key(sample_key("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = BounceKeys::new("BounceKeys");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
+    fn bounce_ignores_non_key_events() {
+        let mut f = KeyFilter::new(Mode::Bounce, 100);
+        let e = KeyEvent {
+            ev_type: 0, // EV_SYN
+            code: 0,
+            value: 0,
+            time_ms: 0,
         };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        assert!(f.feed(e).is_empty());
+    }
+
+    #[test]
+    fn slow_requires_hold() {
+        let mut f = KeyFilter::new(Mode::Slow, 500);
+        assert!(f.feed(ev(30, 1, 1000)).is_empty());
+        // tap released at 200ms → rejected entirely
+        assert!(f.feed(ev(30, 0, 1200)).is_empty());
+        // hold: press at 2000, poll at 2600 (600ms elapsed) → press emitted
+        assert!(f.feed(ev(31, 1, 2000)).is_empty());
+        assert!(f.poll(2400).is_empty()); // 400ms < 500
+        let out = f.poll(2600);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].pressed);
+        assert_eq!(out[0].code, 31);
+        // release → up emitted
+        let out2 = f.feed(ev(31, 0, 3000));
+        assert_eq!(out2.len(), 1);
+        assert!(!out2[0].pressed);
+    }
+
+    #[test]
+    fn slow_release_before_poll() {
+        let mut f = KeyFilter::new(Mode::Slow, 500);
+        f.feed(ev(30, 1, 1000));
+        // released at 1700 (700ms held) without poll → emits both
+        let out = f.feed(ev(30, 0, 1700));
+        assert_eq!(out.len(), 2);
+        assert!(out[0].pressed);
+    }
+
+    #[test]
+    fn gsettings_live() {
+        if !gsettings_available() {
+            eprintln!("skip: gsettings unavailable");
+            return;
+        }
+        if let Ok(b) = load_bounce_config() {
+            eprintln!(
+                "bounce: enabled={} delay={}ms beep={}",
+                b.enabled, b.delay_ms, b.beep_reject
+            );
+        }
+        if let Ok(s) = load_slow_config() {
+            eprintln!("slow: enabled={} delay={}ms", s.enabled, s.delay_ms);
+        }
+        if let Ok(keys) = list_a11y_keys() {
+            assert!(keys.iter().any(|k| k.contains("bouncekeys")));
+        }
     }
 }

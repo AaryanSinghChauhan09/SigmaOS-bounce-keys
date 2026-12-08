@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-bounce-keys — bounce/slow keys accessibility CLI.
 //!
 //! Commands:

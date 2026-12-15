@@ -375,9 +375,6 @@ pub fn list_a11y_keys() -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn ev(code: u16, value: i32, t: u64) -> KeyEvent {
         KeyEvent {

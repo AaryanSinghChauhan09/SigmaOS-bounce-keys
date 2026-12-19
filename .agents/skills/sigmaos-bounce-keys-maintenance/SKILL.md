@@ -1,6 +1,6 @@
 ---
 name: sigmaos-bounce-keys-maintenance
-description: Maintain SigmaOS-bounce-keys (system): Bounce Keys
+description: "Maintain SigmaOS-bounce-keys (system): Bounce Keys"
 ---
 
 # SigmaOS-bounce-keys Maintenance & Parity Skill

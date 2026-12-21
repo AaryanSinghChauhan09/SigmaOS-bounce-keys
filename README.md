@@ -1,6 +1,6 @@
 # SigmaOS-bounce-keys
 
-- **Description:** Bounce Keys
+- **Description:** SigmaOS-bounce-keys — Localization component for SigmaOS.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~683 non-empty LOC
 - **Tests:** `tests/` present

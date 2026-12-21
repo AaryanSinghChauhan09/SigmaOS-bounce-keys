@@ -1,6 +1,6 @@
 # SigmaOS-bounce-keys
 
-- **Description:** SigmaOS-bounce-keys — Localization component for SigmaOS.
+- **Description:** Accessibility filter — bounce keys & slow keys (key debounce/delay) for SigmaOS input
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~683 non-empty LOC
 - **Tests:** `tests/` present

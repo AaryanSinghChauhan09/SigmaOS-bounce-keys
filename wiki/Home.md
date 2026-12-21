@@ -4,7 +4,7 @@ Bounce Keys
 
 ## Overview
 
-`SigmaOS-bounce-keys` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-bounce-keys` — Accessibility filter — bounce keys & slow keys (key debounce/delay) for SigmaOS input. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

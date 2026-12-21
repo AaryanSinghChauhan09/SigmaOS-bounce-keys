@@ -3,7 +3,7 @@ name = "SigmaOS-bounce-keys"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Bounce Keys"
+description = "SigmaOS-bounce-keys — Localization component for SigmaOS."
 upstream = []
 
 [contract]

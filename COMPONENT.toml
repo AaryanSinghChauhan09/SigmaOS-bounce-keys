@@ -7,7 +7,7 @@ description = "Accessibility filter — bounce keys & slow keys (key debounce/de
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-bounce-keys"]
 depends_on = []
 
 [maturity]

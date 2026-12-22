@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Bounce Keys
+- **Description:** Accessibility filter — bounce keys & slow keys (key debounce/delay) for SigmaOS input
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-bounce-keys` · Version `0.1.0` · Kind `localization` · Category `Localization`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

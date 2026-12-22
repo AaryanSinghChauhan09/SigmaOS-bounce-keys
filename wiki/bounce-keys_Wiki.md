@@ -4,7 +4,7 @@ Bounce Keys
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-bounce-keys`
 - **Maturity:** Implemented
 - **Language:** rust
 

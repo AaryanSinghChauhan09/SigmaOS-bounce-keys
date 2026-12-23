@@ -3,6 +3,7 @@ name = "SigmaOS-bounce-keys"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-bounce-keys"
 description = "Accessibility filter — bounce keys & slow keys (key debounce/delay) for SigmaOS input"
 
 [lib]

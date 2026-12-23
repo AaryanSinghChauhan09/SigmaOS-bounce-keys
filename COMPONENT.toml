@@ -4,6 +4,7 @@ tier = 2
 stability = "beta"
 language = "rust"
 description = "Accessibility filter — bounce keys & slow keys (key debounce/delay) for SigmaOS input"
+license = "GPL-3.0-or-later"
 upstream = []
 
 [contract]
